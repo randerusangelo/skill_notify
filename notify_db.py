@@ -18,7 +18,6 @@ def get_or_register_device(device_id: str, descricao: str) -> str:
     cn = _conn()
     try:
         cur = cn.cursor()
-
         cur.execute("""
             SELECT TOP (1) IDENTIFICACAO
               FROM dbo.SMS_TOKENS_ALEXA
@@ -29,7 +28,7 @@ def get_or_register_device(device_id: str, descricao: str) -> str:
 
         row = cur.fetchone()
         if row and row[0]:
-            return str(row[0])
+            return str(row[0]).strip()
 
         auto_ident = os.getenv("AUTO_IDENTIFICACAO_PADRAO", "pendente")
         cur.execute("""
@@ -37,45 +36,76 @@ def get_or_register_device(device_id: str, descricao: str) -> str:
             VALUES (?, ?, ?, GETDATE(), GETDATE())
         """, (auto_ident, device_id, descricao))
         cn.commit()
-        return auto_ident
-
+        return str(auto_ident).strip()
     finally:
         cn.close()
 
-def buscar_mensagens_nao_lidas(identificacao: str) -> list[dict]:
+def contar_mensagens_nao_lidas(identificacao: str) -> int:
+    ident = (identificacao or "").strip()
     cn = _conn()
     try:
         cur = cn.cursor()
         cur.execute("""
-            SELECT ID, MENSAGEM
+            SELECT COUNT(1)
               FROM dbo.SMS_MENSAGENS_ALEXA
-             WHERE IDENTIFICACAO = ?
+             WHERE RTRIM(LTRIM(IDENTIFICACAO)) = ?
                AND READED_AT IS NULL
-             ORDER BY SERVICO, HAPPENED_AT
-        """, (identificacao,))
-        rows = cur.fetchall()
-
-        return [{"ID": int(r[0]), "MENSAGEM": r[1]} for r in rows]
-
+        """, (ident,))
+        row = cur.fetchone()
+        return int(row[0]) if row and row[0] is not None else 0
     finally:
         cn.close()
 
-def marcar_mensagens_como_lidas(ids: list[int]) -> None:
-    if not ids:
-        return
+def buscar_mensagens_nao_lidas(identificacao: str, limit: int = 20) -> list[dict]:
+    ident = (identificacao or "").strip()
+    cn = _conn()
+    try:
+        cur = cn.cursor()
+        cur.execute("""
+            SELECT TOP (?) ID, MENSAGEM
+              FROM dbo.SMS_MENSAGENS_ALEXA
+             WHERE RTRIM(LTRIM(IDENTIFICACAO)) = ?
+               AND READED_AT IS NULL
+             ORDER BY
+                COALESCE(HAPPENED_AT, CREATED_AT, UPDATED_AT) DESC,
+                ID DESC
+        """, (int(limit), ident))
+        rows = cur.fetchall()
+        return [{"ID": int(r[0]), "MENSAGEM": r[1]} for r in rows]
+    finally:
+        cn.close()
+
+def marcar_mensagens_como_lidas(ids: list[int] | None = None, identificacao: str | None = None) -> int:
 
     cn = _conn()
     try:
         cur = cn.cursor()
-        placeholders = ",".join(["?"] * len(ids))
-        sql = f"""
-            UPDATE dbo.SMS_MENSAGENS_ALEXA
-               SET READED_AT = GETDATE(),
-                   UPDATED_AT = GETDATE()
-             WHERE ID IN ({placeholders})
-        """
-        cur.execute(sql, ids)
+
+        if ids and len(ids) > 0:
+            placeholders = ",".join(["?"] * len(ids))
+            sql = f"""
+                UPDATE dbo.SMS_MENSAGENS_ALEXA
+                   SET READED_AT = GETDATE(),
+                       UPDATED_AT = GETDATE()
+                 WHERE ID IN ({placeholders})
+            """
+            cur.execute(sql, ids)
+
+        elif identificacao:
+            sql = """
+                UPDATE dbo.SMS_MENSAGENS_ALEXA
+                   SET READED_AT = GETDATE(),
+                       UPDATED_AT = GETDATE()
+                 WHERE IDENTIFICACAO = ?
+                   AND READED_AT IS NULL
+            """
+            cur.execute(sql, (identificacao,))
+
+        else:
+            return 0
+
         cn.commit()
+        return cur.rowcount or 0
 
     finally:
         cn.close()

@@ -1,13 +1,14 @@
 from flask import Flask, request, jsonify
 from dotenv import load_dotenv
 import os
-import traceback
 import json
 import logging
+import re
 from logging.handlers import RotatingFileHandler
 
 from notify_db import (
     get_or_register_device,
+    contar_mensagens_nao_lidas,
     buscar_mensagens_nao_lidas,
     marcar_mensagens_como_lidas
 )
@@ -17,22 +18,17 @@ load_dotenv()
 app = Flask(__name__)
 
 SKILLS = {
-    "amzn1.ask.skill.1d6ba518-1c5f-4179-8f82-5b0d2cd12ddd": {
-        "desc": "Notificacoes",
-    },
-    "amzn1.ask.skill.e55de150-dd14-46c0-90db-82f0122320aa": {
-        "desc": "Notify",
-    }
+    "amzn1.ask.skill.1d6ba518-1c5f-4179-8f82-5b0d2cd12ddd": {"desc": "Notificacoes"},
+    "amzn1.ask.skill.e55de150-dd14-46c0-90db-82f0122320aa": {"desc": "Notify"},
 }
+
+MAX_MESSAGES_TO_READ = int(os.getenv("MAX_MESSAGES_TO_READ", "20"))
+MAX_SSML_CHARS = int(os.getenv("MAX_SSML_CHARS", "6000"))
 
 def _is_debug() -> bool:
     return str(os.getenv("DEBUG", "0")).lower() in ("1", "true", "yes", "on")
 
 def _configure_logging():
-    """
-    - DEBUG=1: log em console (Flask já mostra bastante)
-    - DEBUG=0: log em arquivo logs/app.log (rotativo)
-    """
     debug_flag = _is_debug()
     if debug_flag:
         app.logger.setLevel(logging.DEBUG)
@@ -48,7 +44,6 @@ def _configure_logging():
     handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
     handler.setLevel(logging.INFO)
 
-    # evita duplicar handlers se reiniciar
     if not any(isinstance(h, RotatingFileHandler) for h in app.logger.handlers):
         app.logger.addHandler(handler)
 
@@ -57,13 +52,33 @@ def _configure_logging():
 def _sanitize_payload(payload: dict) -> dict:
     try:
         p = json.loads(json.dumps(payload))
-        token = p.get("context", {}).get("System", {}).get("apiAccesToken")
+        token = p.get("context", {}).get("System", {}).get("apiAccessToken")
         if token:
             p["context"]["System"]["apiAccessToken"] = token[:20] + "...(masked)"
         return p
     except Exception:
         return payload
-    
+
+def ssml_escape(text: str) -> str:
+    if text is None:
+        return ""
+    text = str(text)
+
+    # remove controles inválidos
+    text = re.sub(r"[\x00-\x08\x0B\x0C\x0E-\x1F]", " ", text)
+
+    # escape XML
+    text = (text
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace('"', "&quot;")
+            .replace("'", "&apos;"))
+
+    # normaliza espaços
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
 def build_response(text, end_session=True, reprompt=None):
     resp = {
         "version": "1.0",
@@ -90,6 +105,48 @@ def get_application_id(payload) -> str | None:
     except Exception:
         return None
 
+def build_messages_speech(total: int, msgs: list[dict]) -> tuple[str, list[int]]:
+    """
+    total = quantidade total não lida (COUNT)
+    msgs  = lista já limitada (TOP 20 mais recentes)
+    """
+    ids_to_mark: list[int] = []
+
+    if total <= 0:
+        return "Você não tem novas mensagens.", []
+
+    if total > MAX_MESSAGES_TO_READ:
+        speech = (
+            f"Você tem {total} novas mensagens. "
+            f"Vou ler apenas as {MAX_MESSAGES_TO_READ} mais recentes. "
+        )
+    else:
+        speech = f"Você tem {total} " + ("novas mensagens. " if total > 1 else "nova mensagem. ")
+
+    # se o COUNT veio >0 mas a lista veio vazia, é sinal de mismatch/trim
+    if not msgs:
+        speech += "Mas não consegui carregar o conteúdo das mensagens agora. Tente novamente em instantes."
+        return ssml_escape(speech), []
+
+    for m in msgs:
+        texto = (m.get("MENSAGEM") or "").strip()
+        if not texto:
+            # não deixa “mudo”
+            trecho = "Mensagem sem conteúdo. "
+        else:
+            trecho = ssml_escape(texto) + " "
+
+        # respeita limite
+        if len(f"<speak>{speech}{trecho}</speak>") > MAX_SSML_CHARS:
+            speech += "Detalhes ocultados para não exceder o limite. "
+            break
+
+        speech += trecho
+        if "ID" in m:
+            ids_to_mark.append(int(m["ID"]))
+
+    return speech.strip(), ids_to_mark
+
 @app.route("/health", methods=["GET"])
 def health():
     return "OK", 200
@@ -99,76 +156,96 @@ def alexa_webhook():
     payload = request.get_json(force=True, silent=True)
 
     if not payload or "request" not in payload:
-        app.logger.warning("Requisição inválida: payload vazio ou sem 'request' ")
+        app.logger.warning("Requisição inválida: payload vazio ou sem 'request'")
         return jsonify(build_response("Requisição inválida.")), 400
-    
+
     try:
         app.logger.info("=== PAYLOAD RECEBIDO DA ALEXA ===\n%s",
                         json.dumps(_sanitize_payload(payload), ensure_ascii=False, indent=2))
-        
     except Exception:
-        app.logger.info("=== PAYLOAD RECEBIDO DA ALEXA (falha ao serializar )===")
-    
+        app.logger.info("=== PAYLOAD RECEBIDO DA ALEXA (falha ao serializar) ===")
 
     app_id = get_application_id(payload)
-
     skill_cfg = SKILLS.get(app_id)
     if not skill_cfg:
         app.logger.warning("Skill inválida: applicationId=%s", app_id)
         return jsonify(build_response("Skill inválida")), 403
-    
-    SKILL_DESC = skill_cfg["desc"]
 
-    r_type = payload["request"]["type"]
+    SKILL_DESC = skill_cfg["desc"]
+    r_type = payload["request"].get("type", "-")
 
     device_id = get_device_id(payload)
     if not device_id:
         app.logger.warning("Sem deviceId no payload. app_id=%s", app_id)
         return jsonify(build_response("Não consegui identificar seu dispositivo.")), 200
 
+    intent_name = "-"  # evita UnboundLocalError em logs
+
     try:
         identificacao = get_or_register_device(device_id=device_id, descricao=SKILL_DESC)
 
-        app.logger.info("REQ: type=%s app_id=%s desc=%s device_id=%s identificacao=%s",
-                        r_type, app_id, SKILL_DESC, device_id, identificacao)
+        app.logger.info(
+            "REQ: type=%s app_id=%s desc=%s device_id=%s identificacao=%s",
+            r_type, app_id, SKILL_DESC, device_id, identificacao
+        )
 
+        # ===== LaunchRequest =====
         if r_type == "LaunchRequest":
-            msgs = buscar_mensagens_nao_lidas(identificacao)
-            if not msgs:
+            total = contar_mensagens_nao_lidas(identificacao)
+
+            if total <= 0:
                 return jsonify(build_response("Você não tem novas mensagens.", end_session=True))
 
-            ids = [m["ID"] for m in msgs]
-            total = len(msgs)
+            msgs = buscar_mensagens_nao_lidas(identificacao, limit=MAX_MESSAGES_TO_READ)
 
-            speech = f"Você tem {total} " + ("novas mensagens." if total > 1 else "nova mensagem.")
-            for m in msgs:
-                speech += " " + (m["MENSAGEM"] or "")
+            app.logger.info("DB: total=%s, msgs_carregadas=%s", total, len(msgs))
 
-            marcar_mensagens_como_lidas(ids)
+            speech, ids_to_mark = build_messages_speech(total, msgs)
+            #teste
+            qtd = marcar_mensagens_como_lidas(identificacao=identificacao)
+
+            app.logger.info("DB: marcadas_como_lidas=%s identificacao=%s", qtd, identificacao)
+            #fim do teste
+            if ids_to_mark:
+                marcar_mensagens_como_lidas(ids_to_mark)
+
+            app.logger.info(
+                "SSML chars=%s total_msgs=%s lendo=%s r_type=%s",
+                len(speech), total, len(ids_to_mark), r_type
+            )
+
             return jsonify(build_response(speech, end_session=True))
 
+        # ===== IntentRequest =====
         if r_type == "IntentRequest":
             intent_obj = payload["request"].get("intent", {}) or {}
-            intent_name = intent_obj.get("name", "")
-            print("INTENT NAME:", intent_name)
+            intent_name = intent_obj.get("name", "") or "-"
 
             if intent_name in ("ReadMessagesIntent", "GetNotificationsIntent", "HelloWorldIntent"):
-                msgs = buscar_mensagens_nao_lidas(identificacao)
-                if not msgs:
+                total = contar_mensagens_nao_lidas(identificacao)
+
+                if total <= 0:
                     return jsonify(build_response("Você não tem novas mensagens.", end_session=True))
 
-                ids = [m["ID"] for m in msgs]
-                total = len(msgs)
+                msgs = buscar_mensagens_nao_lidas(identificacao, limit=MAX_MESSAGES_TO_READ)
+                app.logger.info("DB: total=%s, msgs_carregadas=%s", total, len(msgs))
 
-                speech = f"Você tem {total} " + ("novas mensagens." if total > 1 else "nova mensagem.")
-                for m in msgs:
-                    speech += " " + (m["MENSAGEM"] or "")
+                speech, ids_to_mark = build_messages_speech(total, msgs)
+                qtd = marcar_mensagens_como_lidas(identificacao=identificacao)
 
-                marcar_mensagens_como_lidas(ids)
+                app.logger.info("DB: marcadas_como_lidas=%s identificacao=%s", qtd, identificacao)
+
+                if ids_to_mark:
+                    marcar_mensagens_como_lidas(ids_to_mark)
+
+                app.logger.info(
+                    "SSML chars=%s total_msgs=%s lendo=%s intent=%s",
+                    len(speech), total, len(ids_to_mark), intent_name
+                )
 
                 return jsonify(build_response(speech, end_session=True))
 
-            if intent_name in ("AMAZON.HelpIntent",):
+            if intent_name == "AMAZON.HelpIntent":
                 return jsonify(build_response(
                     "Você pode dizer: leia minhas mensagens.",
                     end_session=False,
@@ -185,38 +262,12 @@ def alexa_webhook():
 
         return jsonify(build_response("Requisição não suportada.", end_session=True))
 
-    except Exception :
+    except Exception:
         app.logger.exception("Erro no processamento do webhook")
         return jsonify(build_response("Ocorreu um erro ao processar sua solicitação.")), 200
 
 if __name__ == "__main__":
     _configure_logging()
-
     HOST = os.getenv("HOST", "0.0.0.0")
     PORT = int(os.getenv("PORT", "5000"))
-
-    if _is_debug():
-        app.run(host=HOST, port=PORT, debug=True)
-    
-    else:
-        from waitress import serve
-
-        THREADS             = int(os.getenv("THREADS", "4"))
-        CONNECTION_LIMIT    = int(os.getenv("CONNECTION_LIMIT", "100"))
-        CHANNEL_TIMEOUT     = int(os.getenv("CHANNEL_TIMEOUT", "30"))
-
-        app.logger.info(
-            "Iniciando Waitress em %s:%s (threads=%s, conn_limit=%s, timeout=%ss)",
-            HOST, PORT, THREADS, CONNECTION_LIMIT, CHANNEL_TIMEOUT
-        )
-
-        serve(
-            app,
-            host=HOST,
-            port=PORT,
-            threads=THREADS,
-            connection_limit=CONNECTION_LIMIT,
-            channel_timeout=CHANNEL_TIMEOUT,
-            ident="alexa-notify"
-        )
-
+    app.run(host=HOST, port=PORT, debug=_is_debug())
