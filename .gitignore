@@ -1,6 +1,7 @@
 # Arquivos de ambiente : 
 .env
 .vscode
+.agent/
 
 # Cache
 __pycache__/
