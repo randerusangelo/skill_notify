@@ -5,6 +5,7 @@ import json
 import logging
 import re
 from logging.handlers import RotatingFileHandler
+from collections import OrderedDict
 
 from notify_db import (
     get_or_register_device,
@@ -63,11 +64,7 @@ def ssml_escape(text: str) -> str:
     if text is None:
         return ""
     text = str(text)
-
-    # remove controles inválidos
     text = re.sub(r"[\x00-\x08\x0B\x0C\x0E-\x1F]", " ", text)
-
-    # escape XML
     text = (text
             .replace("&", "&amp;")
             .replace("<", "&lt;")
@@ -75,9 +72,16 @@ def ssml_escape(text: str) -> str:
             .replace('"', "&quot;")
             .replace("'", "&apos;"))
 
-    # normaliza espaços
     text = re.sub(r"\s+", " ", text).strip()
     return text
+
+#teste de normalizar o texto das mensagens, pra tentar padronizar e agrupar posteriormente
+def normalize_for_grouping(text: str) -> str:
+    if text is None:
+        return ""
+    t = str(text).strip()
+    t = re.sub(r"\s+", " ", t)             
+    return t
 
 def build_response(text, end_session=True, reprompt=None):
     resp = {
@@ -106,10 +110,6 @@ def get_application_id(payload) -> str | None:
         return None
 
 def build_messages_speech(total: int, msgs: list[dict]) -> tuple[str, list[int]]:
-    """
-    total = quantidade total não lida (COUNT)
-    msgs  = lista já limitada (TOP 20 mais recentes)
-    """
     ids_to_mark: list[int] = []
 
     if total <= 0:
@@ -123,27 +123,43 @@ def build_messages_speech(total: int, msgs: list[dict]) -> tuple[str, list[int]]
     else:
         speech = f"Você tem {total} " + ("novas mensagens. " if total > 1 else "nova mensagem. ")
 
-    # se o COUNT veio >0 mas a lista veio vazia, é sinal de mismatch/trim
     if not msgs:
-        speech += "Mas não consegui carregar o conteúdo das mensagens agora. Tente novamente em instantes."
+        speech += "Não consegui carregar o conteúdo das mensagens agora. Tente novamente em instantes."
         return ssml_escape(speech), []
+    
+    grouped = OrderedDict()
 
     for m in msgs:
-        texto = (m.get("MENSAGEM") or "").strip()
-        if not texto:
-            # não deixa “mudo”
-            trecho = "Mensagem sem conteúdo. "
-        else:
-            trecho = ssml_escape(texto) + " "
+        raw = (m.get("MENSAGEM") or "").strip()
+        key = re.sub(r"\s+", " ", raw) if raw else " "
 
-        # respeita limite
+        if key not in grouped:
+            grouped[key] = {"count":1, "text":raw, "ids":[]}
+        else:
+            grouped[key]["count"] += 1
+
+        if "ID" in m and m["ID"] is not None:
+            grouped[key]["ids"].append(int(m["ID"]))
+
+        for key, item in grouped.items():
+            count = item["count"]
+            texto = (item["text"] or "").strip()              
+
+            if not texto:
+                trecho = "Mensagem sem conteúdo. "
+            else:
+                texto_safe = ssml_escape(texto)
+                if count > 1:
+                    trecho = f"Você tem {count} mensagens referentes a : {texto_safe}. "
+                else:
+                    trecho = f"{texto_safe}."
+
         if len(f"<speak>{speech}{trecho}</speak>") > MAX_SSML_CHARS:
             speech += "Detalhes ocultados para não exceder o limite. "
             break
 
         speech += trecho
-        if "ID" in m:
-            ids_to_mark.append(int(m["ID"]))
+        ids_to_mark.append(item["ids"])
 
     return speech.strip(), ids_to_mark
 
@@ -179,7 +195,7 @@ def alexa_webhook():
         app.logger.warning("Sem deviceId no payload. app_id=%s", app_id)
         return jsonify(build_response("Não consegui identificar seu dispositivo.")), 200
 
-    intent_name = "-"  # evita UnboundLocalError em logs
+    intent_name = "-" 
 
     try:
         identificacao = get_or_register_device(device_id=device_id, descricao=SKILL_DESC)
@@ -189,7 +205,6 @@ def alexa_webhook():
             r_type, app_id, SKILL_DESC, device_id, identificacao
         )
 
-        # ===== LaunchRequest =====
         if r_type == "LaunchRequest":
             total = contar_mensagens_nao_lidas(identificacao)
 
@@ -201,11 +216,9 @@ def alexa_webhook():
             app.logger.info("DB: total=%s, msgs_carregadas=%s", total, len(msgs))
 
             speech, ids_to_mark = build_messages_speech(total, msgs)
-            #teste
             qtd = marcar_mensagens_como_lidas(identificacao=identificacao)
 
             app.logger.info("DB: marcadas_como_lidas=%s identificacao=%s", qtd, identificacao)
-            #fim do teste
             if ids_to_mark:
                 marcar_mensagens_como_lidas(ids_to_mark)
 
@@ -216,7 +229,6 @@ def alexa_webhook():
 
             return jsonify(build_response(speech, end_session=True))
 
-        # ===== IntentRequest =====
         if r_type == "IntentRequest":
             intent_obj = payload["request"].get("intent", {}) or {}
             intent_name = intent_obj.get("name", "") or "-"
